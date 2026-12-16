@@ -1,30 +1,9 @@
 #!/usr/bin/env bash
 
 #
-# Script d'installation de paquets & configuration server Apache2
+# Script d'installation de paquets & configuration server Apache2 (Raspberry Pi OS)
+# La configuration et les données sont restaurées depuis l'archive de la clé USB.
 #
-
-# Déclaration du fichier de log
-LOGFILE="/home/"$USER"/install-server.log"
-log_action() {
-    local MESSAGE="$1"
-    echo "$(date '+%Y-%m-%d %H:%M:%S') - $MESSAGE" | sudo tee -a "$LOGFILE"
-    logger "$MESSAGE"
-}
-# Capture toute la sortie du script (optionnel)
-exec > >(tee -a "$LOGFILE") 2>&1
-
-# Monter la clé USB
-sudo mkdir -p /media/"$USER"/USB
-sudo mount -t vfat /dev/sda1 /media/"$USER"/USB
-BACKUP_ARCHIVE="/media/"$USER"/USB/backup.tar.gz"
-
-# Vérifier si le script est exécuté avec les privilèges root
-# if [ "$(id -u)" -ne 0 ]; then
-# 	log_action "❌ Ce script doit être exécuté avec les privilèges root."
-# 	echo "❌ Ce script doit être exécuté avec les privilèges root."
-#     exit 1
-# fi
 
 # Quitte le programme si une commande échoue
 set -o errexit
@@ -33,8 +12,23 @@ set -o nounset
 # Quitte le programme si une commande échoue dans un pipe
 set -o pipefail
 
-clear
-cat << "EOF"
+USER=${USER:-$(id -un)}
+LOGFILE="$HOME/install-server.log"
+# Clé USB contenant backup.tar.gz (surchargeable : USB_DEVICE=/dev/sdb1 ./install.sh)
+USB_DEVICE="${USB_DEVICE:-/dev/sda1}"
+USB_DIR="${USB_DIR:-/media/$USER/USB}"
+BACKUP_ARCHIVE="$USB_DIR/backup.tar.gz"
+WEB_DIR=/var/www/html/renaud
+# Version PHP par défaut de la distribution, détectée par install_packages
+PHP_VERSION=""
+# Dossier des téléchargements, créé et supprimé par main
+WORK_DIR=""
+# Étapes en échec, affichées dans le résumé final
+FAILED=()
+
+banner() {
+    clear || true
+    cat << "EOF"
 Renaud G.
 Version : 1.0
 
@@ -55,553 +49,390 @@ Version : 1.0
 			  \____   )MMMMMM|   .'
 			       `-'       `--'
 
-Installation de serveur LAMP    (/home/"$USER"/install-server.log)
+EOF
+    echo "Installation de serveur LAMP    ($LOGFILE)"
+    cat << "EOF"
 /!\⚠️Bien penser à REBOOT après l'execution de ce script⚠️/!\
 
 EOF
-
-user_install() {
-	# Ajouter un nouvel utilisateur
-	read -p "Entre ton nouvel utilisateur : " USERNAME
-    sudo adduser "$USERNAME"
-    # Ajouter l'utilisateur aux sudoers directement
-    echo "$USERNAME ALL=(ALL) ALL" | sudo tee -a /etc/sudoers.d/"$USERNAME"
-    # Passer sur la session du nouvel utilisateur
-    sudo su - "$USERNAME" -c "bash"
-    # Supprimer l'utilisateur 'pi'
-    sudo userdel -r pi
-	log_action "user "$USERNAME" ajouté ✅️\n"
-	echo "user "$USERNAME" ajouté ✅️\n"
 }
 
-usb_install() {
-	# Récupérer le nom de la clé USB montée
-	USB_KEY=/media/"$USER"/USB
-	if [ -n "$USB_KEY" ]; then
-	    log_action "Clé USB détectée."
-	else
-	    log_action "❌ Aucune clé USB détectée."
-	    exit 1
-	fi
-	# Vérifier si l'archive existe
-	if [ ! -f "$BACKUP_ARCHIVE" ]; then
-	    log_action "❌ L'archive $BACKUP_ARCHIVE est introuvable !"
-	    exit 1
-	fi
-	log_action "Récupération et extraction de l'archive USB"
-	echo "Récupération et extraction de l'archive USB"
-	# Répertoires archivés en ne mettant PAS le / devant.
-	tar -xvzf "$BACKUP_ARCHIVE" -C / \
-	    "home/"$USER"/Documents" \
-	    "etc/default/keyboard" \
-	    "etc/ssh/sshd_config" \
-	    "var/www/html" \
-	    "etc/init.d/firewall" \
-	    "etc/hosts" \
-	    "etc/hostname" \
-	    "etc/apache2/apache2.conf" \
-	    "etc/apache2/sites-available" \
-	    "etc/apache2/mods-available/remoteip.conf" \
-	    "etc/pam.d/sshd" \
-	    "etc/ssmtp" \
-	    "etc/fail2ban" \
-	    "etc/portsentry/portsentry.conf" \
-	    "etc/default/portsentry" \
-	    "etc/rkhunter.conf" \
-	    "etc/modsecurity/modsecurity.conf" \
-	    "etc/apache2/conf.d/security" \
-	    "etc/apache2/conf-available/security.conf" \
-	    "etc/cron.daily/00logwatch" \
-	    "etc/logwatch/conf/logwatch.conf" \
-	    "etc/default/automysqlbackup" \
-	    "etc/motd" \
-	    "etc/clamav/clamd.conf" \
-	    "etc/clamav/freshclam.conf" \
-	    "etc/nftables.conf" \
-	    "usr/local/bin/update-geoallow.sh" \
-	    "usr/local/bin/nft-safe-reload.sh" \
-	    "home/"$USER"/scriptBackup" \
-	    "home/"$USER"/exeBackup.sh" \
-	    "home/"$USER"/.bashrc" \
-	    "home/"$USER"/.bash_history"
-	log_action "Les repertoires /etc sont installés ✅️\n"
-	echo "Les repertoires /etc sont installés ✅️\n"
-
-	# Appliquer les modifications pour le keyboard
-	sudo setupcon
-	sudo systemctl restart ssh
-	log_action "modifications pour le keyboard installés ✅️\n"
-	echo "modifications pour le keyboard installés ✅️\n"
+# Message horodaté : écran, journal (sortie dupliquée par main) et syslog
+log_action() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1"
+    logger -t server-install -- "$1"
 }
 
-iptable_install() {
-	# Donner les bonnes permissions au fichier
-	sudo chmod +x /etc/init.d/firewall
-	# Ajouter le script au démarrage du système
-	sudo update-rc.d firewall defaults
-	log_action "Iptable Installé ✅️\n"
-	echo "Iptable Installé ✅️\n"
+# apt-get sans question. Les fichiers de configuration déjà présents (restaurés
+# depuis l'archive) sont conservés au lieu d'être remplacés par ceux des paquets.
+apt_get() {
+    sudo apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
-apt_install() {
-	sudo wget -qO /etc/apt/trusted.gpg.d/php.gpg https://packages.sury.org/php/apt.gpg
-	echo "deb https://packages.sury.org/php/ $(lsb_release -sc) main" | sudo tee /etc/apt/sources.list.d/php.list
-	sudo apt update && sudo apt upgrade
-	log_action "Les paquets APT sont à jour ✅️\n"
-	echo "Les paquets APT sont à jour ✅️\n"
-
-	packages_apt="apache2 \
-		          libapache2-mod-security2 \
-		          libapache2-mod-evasive \
-		          ntp \
-		          ntpdate \
-		          modsecurity-crs \
-		          libpam-tmpdir \
-		          lynis \
-		          rkhunter \
-		          portsentry \
-		          fail2ban \
-		          ssmtp \
-		          mariadb-server \
-		          wondershaper \
-		          clamav \
-		          clamav-daemon \
-		          autoconf \
-		          libtool \
-		          automake \
-		          automysqlbackup \
-		          ccze \
-		          php8.4 \
-		          php8.4-cli
-		          php8.4-fpm \
-		          php8.4-opcache \
-		          php8.4-curl \
-		          php8.4-mbstring \
-		          php8.4-zip \
-		          php8.4-xml \
-		          php8.4-gd \
-		          php8.4-bcmath \
-		          php8.4-apcu \
-		          php8.4-redis \
-		          php8.4-mysql \
-		          php8.4-mcrypt \
-		          php8.4-imagick \
-		          php8.4-intl \
-		          php8.4-json \
-		          libapache2-mod-php8.4 \
-		          libapache2-mod-fcgid \
-		          apt-transport-https \
-		          ca-certificates \
-		          bmon \
-		          htop \
-		          logwatch \
-		          ntpdate \
-		          redis-server \
-		          build-essential \
-		          python3-pip \
-		          clamav \
-		          clamav-daemon \
-		          expect \
-		          phpmyadmin \
-		          wget \
-		          curl \
-		          unzip \
-		          ufw \
-		          mailx \
-		          debootstrap"
-
-	# Installation des paquets APT
-	sudo apt install $packages_apt -y
-	if [ $? -ne 0 ]; then
-		log_action "Erreur lors de l'installation des paquets APT"
-	    echo "Erreur lors de l'installation des paquets APT"
-	    exit 1
-	fi
-	log_action "Les paquets APT sont installés ✅️\n"
-	echo "Les paquets APT sont installés ✅️\n"
+# Pose la question $1 jusqu'à obtenir une des deux lettres de $2, puis l'affiche en minuscule
+ask() {
+    local reply letters=${2^^}
+    while true; do
+        read -rp "$1" reply || return 1
+        reply=${reply,,}
+        reply=${reply:0:1}
+        if [[ -n $reply && $2 == *"$reply"* ]]; then
+            echo "$reply"
+            return 0
+        fi
+        echo "⛔️ Entrez ${letters:0:1} ou ${letters:1:1}" >&2
+    done
 }
 
-wiringpi_install() {
-	# Ajout de lib pour TM1637
-	pip install wiringpi
-	log_action "wiringpi Installé ✅️\n"
-	echo "wiringpi Installé ✅️\n"
+# Demande une valeur non vide ($1 : question ; $2 = -s : saisie masquée) et l'affiche
+read_value() {
+    local value=""
+    while [[ -z $value ]]; do
+        if [[ ${2:-} == -s ]]; then
+            read -rsp "$1" value || return 1
+            echo >&2
+        else
+            read -rp "$1" value || return 1
+        fi
+    done
+    printf '%s' "$value"
 }
 
-a2_install() {
-	# Demarrage des services Apache2 et MariaDb au démarrage
-	sudo systemctl start apache2 && sudo systemctl enable apache2
-	sudo systemctl start mariadb && sudo systemctl enable mariadb
-	log_action "Les services Apache et MariaDb sont demarrer et activés ✅️\n"
-	echo "Les services Apache et MariaDb sont demarrer et activés ✅️\n"
+# Chaîne SQL entre apostrophes, antislashs et apostrophes échappés
+sql_quote() {
+    local s=${1//\\/\\\\}
+    printf "'%s'" "${s//\'/\'\'}"
 }
 
-wondershaper_install() {
-	sudo systemctl start wondershaper && sudo systemctl enable wondershaper
-	log_action "Le service Wondershaper est demarré et activé ✅️\n"
-	echo "Le service Wondershaper est demarré et activé ✅️\n"
+# Identifiant SQL (nom de base) entre accents graves
+sql_ident() {
+    printf '`%s`' "${1//\`/\`\`}"
 }
 
-mysql_install() {
-    # Installation sécurisée de MariaDB avec expect
-    echo "Sécurisation de MariaDB..."
-    read -s -p "Entrez le mot de passe root pour MariaDB : " root_password
-    echo
-    read -p "Entrez le nom du nouvel utilisateur : " new_user
-    read -s -p "Entrez le mot de passe pour le nouvel utilisateur : " new_user_password
-    echo
-    read -p "Entrez le nom de la base de données : " database_name
-    # Script expect pour automatiser mysql_secure_installation
-    expect <<EOF
-spawn sudo mysql_secure_installation
-expect "Enter current password for root (enter for none):"
-send "\n"
-expect "Set root password?"
-send "Y\n"
-expect "New password:"
-send "$root_password\n"
-expect "Re-enter new password:"
-send "$root_password\n"
-expect "Remove anonymous users?"
-send "Y\n"
-expect "Disallow root login remotely?"
-send "Y\n"
-expect "Remove test database and access to it?"
-send "Y\n"
-expect "Reload privilege tables now?"
-send "Y\n"
-expect eof
-EOF
-    log_action "Création de la base de données et de l'utilisateur..."
-    echo "Création de la base de données et de l'utilisateur..."
-    sudo mysql -u root -p"$root_password" <<MYSQL_SCRIPT
-CREATE DATABASE IF NOT EXISTS \`$database_name\`;
-CREATE USER IF NOT EXISTS '$new_user'@'localhost' IDENTIFIED BY '$new_user_password';
-GRANT ALL PRIVILEGES ON \`$database_name\`.* TO '$new_user'@'localhost';
+# Fixe « $2=$3 » dans le php.ini $1 : la ligne existante (même commentée) est
+# remplacée, sinon elle est ajoutée
+set_ini() {
+    local file=$1 param=$2 value=$3
+    sudo sed -i "s|^ *;*\($param\)=.*|\1=$value|" "$file"
+    grep -q "^$param=" "$file" || echo "$param=$value" | sudo tee -a "$file" > /dev/null
+}
+
+# Remplace le bloc géré par ce script dans la crontab de l'utilisateur $1 par
+# l'entrée standard : relancer le script ne duplique pas les tâches
+set_cron_block() {
+    local user=$1 current
+    current=$(sudo crontab -u "$user" -l 2> /dev/null |
+        sed '/^# BEGIN server-install$/,/^# END server-install$/d') || current=""
+    {
+        [[ -z $current ]] || printf '%s\n' "$current"
+        echo "# BEGIN server-install"
+        cat
+        echo "# END server-install"
+    } | sudo crontab -u "$user" -
+}
+
+# Clone $1 dans $2, ou met à jour le clone existant (les fichiers locaux sont conservés)
+clone_or_update() {
+    local url=$1 dest=$2
+    if [[ -d $dest/.git ]]; then
+        git -C "$dest" pull --ff-only
+    else
+        rm -rf "$dest"
+        git clone --depth 1 "$url" "$dest"
+    fi
+}
+
+mount_usb() {
+    if [[ ! -f $BACKUP_ARCHIVE ]]; then
+        sudo mkdir -p "$USB_DIR"
+        mountpoint -q "$USB_DIR" || sudo mount -t vfat "$USB_DEVICE" "$USB_DIR"
+    fi
+    if [[ ! -f $BACKUP_ARCHIVE ]]; then
+        log_action "❌ L'archive $BACKUP_ARCHIVE est introuvable !"
+        exit 1
+    fi
+}
+
+# Restaure la configuration et les données en une seule lecture de l'archive (elle
+# peut peser plusieurs Go). L'archive est créée sans le « / » initial des chemins.
+restore_backup() {
+    local home=${HOME#/}
+    sudo tar -xzf "$BACKUP_ARCHIVE" -C / \
+        "$home/Documents" \
+        "etc/default/keyboard" \
+        "etc/ssh/sshd_config" \
+        "var/www/html" \
+        "etc/hosts" \
+        "etc/hostname" \
+        "etc/apache2/apache2.conf" \
+        "etc/apache2/sites-available" \
+        "etc/apache2/mods-available/remoteip.conf" \
+        "etc/pam.d/sshd" \
+        "etc/ssmtp" \
+        "etc/fail2ban" \
+        "etc/portsentry/portsentry.conf" \
+        "etc/default/portsentry" \
+        "etc/rkhunter.conf" \
+        "etc/modsecurity/modsecurity.conf" \
+        "etc/apache2/conf.d/security" \
+        "etc/apache2/conf-available/security.conf" \
+        "etc/cron.daily/00logwatch" \
+        "etc/logwatch/conf/logwatch.conf" \
+        "etc/default/automysqlbackup" \
+        "etc/motd" \
+        "etc/clamav/clamd.conf" \
+        "etc/clamav/freshclam.conf" \
+        "etc/nftables.conf" \
+        "etc/phpmyadmin/.htpasswd" \
+        "usr/local/bin/update-geoallow.sh" \
+        "usr/local/bin/nft-safe-reload.sh" \
+        "$home/scriptBackup" \
+        "$home/exeBackup.sh" \
+        "$home/.bashrc" \
+        "$home/.bash_history" \
+        "$home/datanextcloud"
+}
+
+install_packages() {
+    sudo apt-get update
+    apt_get upgrade
+
+    # PHP de la distribution (8.2 sous bookworm, 8.4 sous trixie) : pas de dépôt
+    # tiers, et les paquets php-* sans version (phpMyAdmin…) restent cohérents
+    PHP_VERSION=$(apt-cache depends php |
+        awk '$1 == "Depends:" && $2 ~ /^php[0-9.]+$/ && !n++ { print substr($2, 4) }')
+    if [[ -z $PHP_VERSION ]]; then
+        log_action "❌ Version PHP par défaut introuvable (apt-cache depends php)"
+        exit 1
+    fi
+    log_action "PHP $PHP_VERSION (version de la distribution)"
+
+    local p available=() missing=() packages=(
+        apache2 libapache2-mod-security2 libapache2-mod-evasive modsecurity-crs
+        "php$PHP_VERSION"-{fpm,cli,opcache,curl,mbstring,zip,xml,gd,bcmath,mysql,intl}
+        php-apcu php-redis php-imagick php-mcrypt
+        mariadb-server automysqlbackup phpmyadmin redis-server
+        certbot python3-certbot-apache
+        nftables unattended-upgrades apt-listchanges
+        fail2ban portsentry rkhunter lynis libpam-tmpdir clamav clamav-daemon logwatch
+        ssmtp bsd-mailx ntp ntpdate
+        git wget curl unzip ca-certificates build-essential python3-pip python3-venv python3-dev
+        bmon htop ccze debootstrap
+    )
+    # Un paquet absent de cette version de l'OS est signalé, sans bloquer les autres
+    for p in "${packages[@]}"; do
+        if [[ -n $(apt-cache madison "$p") ]]; then
+            available+=("$p")
+        else
+            missing+=("$p")
+        fi
+    done
+    if ((${#missing[@]})); then
+        log_action "⚠️ Paquets indisponibles sur cette version de l'OS, ignorés : ${missing[*]}"
+        FAILED+=("paquets indisponibles (${missing[*]})")
+    fi
+    apt_get install "${available[@]}"
+}
+
+# sshd_config vient de l'archive : il est vérifié avant le redémarrage pour ne
+# pas perdre l'accès SSH
+restart_ssh() {
+    sudo sshd -t
+    sudo systemctl restart ssh
+}
+
+# Bibliothèque de l'afficheur TM1637 (cpuTemp.py, lancé par la crontab root).
+# venv dédié : pip refuse d'installer hors venv (PEP 668) ; il voit les paquets système.
+install_wiringpi() {
+    local venv=$HOME/Documents/tm1637/venv
+    python3 -m venv --system-site-packages "$venv"
+    "$venv/bin/pip" install wiringpi
+}
+
+# Version magnific0 (/usr/local/sbin) : la crontab utilise sa syntaxe « -a -d -u »,
+# que la version Debian (1.1a, absente de trixie) ne comprend pas
+install_wondershaper() {
+    clone_or_update https://github.com/magnific0/wondershaper.git "$HOME/wondershaper"
+    sudo make -C "$HOME/wondershaper" install
+}
+
+# Équivalent SQL de mysql_secure_installation. root garde l'accès par socket
+# (sudo mariadb) et reçoit un mot de passe (phpMyAdmin). Aucun secret en argument.
+secure_mariadb() {
+    local root_password new_user new_user_password database_name
+    root_password=$(read_value "Entrez le mot de passe root pour MariaDB : " -s)
+    new_user=$(read_value "Entrez le nom du nouvel utilisateur : ")
+    new_user_password=$(read_value "Entrez le mot de passe pour le nouvel utilisateur : " -s)
+    database_name=$(read_value "Entrez le nom de la base de données : ")
+    sudo mariadb << SQL
+ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket OR mysql_native_password USING PASSWORD($(sql_quote "$root_password"));
+DELETE FROM mysql.global_priv WHERE User = '';
+DELETE FROM mysql.global_priv WHERE User = 'root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
+DROP DATABASE IF EXISTS test;
+CREATE DATABASE IF NOT EXISTS $(sql_ident "$database_name");
+CREATE USER IF NOT EXISTS $(sql_quote "$new_user")@'localhost' IDENTIFIED BY $(sql_quote "$new_user_password");
+GRANT ALL PRIVILEGES ON $(sql_ident "$database_name").* TO $(sql_quote "$new_user")@'localhost';
 FLUSH PRIVILEGES;
-MYSQL_SCRIPT
-
-    sudo systemctl restart mariadb
-    log_action "MySQL Installé et sécurisé ✅️\n"
-    echo "MySQL Installé et sécurisé ✅️\n"
+SQL
 }
 
-phpmyadmin_install() {
-	sudo apt install phpmyadmin
-	sudo ln -s /usr/share/phpmyadmin /var/www/html/renaud/phpmyadmin
-	# Répertoires archivés en ne mettant PAS le / devant.
-	tar -xvzf "$BACKUP_ARCHIVE" -C / "etc/phpmyadmin/.htpasswd"
-	log_action "PhpMyAdmin Installé ✅️\n"
-	echo "PhpMyAdmin Installé ✅️\n"
+# Le paquet charge déjà /etc/modsecurity/*.conf et les règles CRS (security2.conf) :
+# les inclure une seconde fois duplique les règles et Apache refuse de démarrer
+setup_modsecurity() {
+    if grep -qs 'IncludeOptional /etc/modsecurity' /etc/apache2/apache2.conf; then
+        log_action "⚠️ apache2.conf (archive) inclut encore /etc/modsecurity : retirez ce bloc, il fait doublon avec security2.conf"
+    fi
+    sudo a2enmod security2
+    sudo a2enconf security
 }
 
-modsecurity_install() {
-	echo -e "\n<IfModule security2_module>" | sudo tee -a /etc/apache2/apache2.conf
-	echo "    IncludeOptional /etc/modsecurity/*.conf" | sudo tee -a /etc/apache2/apache2.conf
-	echo "    IncludeOptional /etc/modsecurity/rules/*.conf" | sudo tee -a /etc/apache2/apache2.conf
-	echo "</IfModule>" | sudo tee -a /etc/apache2/apache2.conf
-	log_action "Modsecurity Installé ✅️\n"
-	echo "Modsecurity Installé ✅️\n"
+# PHP-FPM avec mpm_event (pas de mod_php) ; réglages opcache pour Nextcloud
+setup_php() {
+    local fpm=/etc/php/$PHP_VERSION/fpm/php.ini cli=/etc/php/$PHP_VERSION/cli/php.ini ini
+    for ini in "$fpm" "$cli"; do
+        set_ini "$ini" opcache.memory_consumption 256
+        set_ini "$ini" opcache.interned_strings_buffer 32
+    done
+    set_ini "$fpm" opcache.enable 1
+    set_ini "$fpm" opcache.enable_cli 1
+    set_ini "$fpm" opcache.max_accelerated_files 10000
+    set_ini "$fpm" opcache.revalidate_freq 1
+    set_ini "$fpm" opcache.save_comments 1
+
+    if [[ -e /etc/apache2/mods-enabled/php$PHP_VERSION.load ]]; then
+        sudo a2dismod "php$PHP_VERSION"
+    fi
+    sudo a2dismod mpm_prefork
+    sudo a2enmod mpm_event ssl headers env dir mime rewrite setenvif proxy_fcgi remoteip evasive
+    sudo a2enconf "php$PHP_VERSION-fpm"
+    sudo a2ensite renaud default-ssl
+    sudo chown -R "$USER":www-data /var/www/html/
+    sudo systemctl restart "php$PHP_VERSION-fpm" apache2
 }
 
-modsecurity_crs_install() {
-	sudo a2enconf security
-	sudo ln -s /usr/share/modsecurity-crs/crs-setup.conf /etc/modsecurity/crs-setup.conf
-	sudo ln -s /usr/share/modsecurity-crs/rules/*.conf /etc/modsecurity/rules/
-	log_action "Modsecurity crs Installé ✅️\n"
-	echo "Modsecurity crs Installé ✅️\n"
+setup_unattended_upgrades() {
+    echo "unattended-upgrades unattended-upgrades/enable_auto_updates boolean true" |
+        sudo debconf-set-selections
+    sudo dpkg-reconfigure -f noninteractive unattended-upgrades
 }
 
-fpm_php_install() {
-	PHP_INI_FILE="/etc/php/8.4/fpm/php.ini"
-	# Fonction pour remplacer ou ajouter une ligne dans php.ini
-	update_php_ini() {
-	    local param=$1
-	    local value=$2
-	    # Remplacer la ligne si elle existe (commentée ou non)
-	    sed -i "s|^ *;*\($param\)=.*|\1=$value|" "$PHP_INI_FILE"
-	    # Ajouter la ligne si elle n'existe pas
-	    grep -q "^$param=" "$PHP_INI_FILE" || echo "$param=$value" >> "$PHP_INI_FILE"
-	}
-	# Mettre à jour les paramètres
-	update_php_ini "opcache.enable" "1"
-	update_php_ini "opcache.enable_cli" "1"
-	update_php_ini "opcache.memory_consumption" "128"
-	update_php_ini "opcache.interned_strings_buffer" "8"
-	update_php_ini "opcache.max_accelerated_files" "10000"
-	update_php_ini "opcache.revalidate_freq" "1"
-	update_php_ini "opcache.save_comments" "1"
-	log_action "Le fichier php.ini a été mis à jour avec les nouveaux paramètres."
-	echo "Le fichier php.ini a été mis à jour avec les nouveaux paramètres."
-	sudo systemctl restart php8.4-fpm.service
-	log_action "fpmPHP Installé ✅️\n"
-	echo "fpmPHP Installé ✅️\n"
+# Pare-feu : /etc/nftables.conf et les scripts GeoAllow viennent de l'archive. La
+# syntaxe est vérifiée avant chargement : un fichier invalide ne coupe pas l'accès.
+setup_nftables() {
+    sudo chmod +x /usr/local/bin/update-geoallow.sh /usr/local/bin/nft-safe-reload.sh
+    sudo /usr/local/bin/update-geoallow.sh
+    sudo nft -c -f /etc/nftables.conf
+    sudo nft -f /etc/nftables.conf
+    sudo systemctl enable nftables
 }
 
-php_install() {
-	PHP_INI_FILES=("/etc/php/8.4/apache2/php.ini" "/etc/php/8.4/cli/php.ini")
-	# Fonction pour remplacer ou ajouter une ligne dans php.ini
-	update_php_ini() {
-	    local file=$1
-	    local param=$2
-	    local value=$3
-	    # Remplacer la ligne si elle existe (commentée ou non)
-	    sed -i "s|^ *;*\($param\)=.*|\1=$value|" "$file"
-	    # Ajouter la ligne si elle n'existe pas
-	    grep -q "^$param=" "$file" || echo "$param=$value" >> "$file"
-	}
-	# Mettre à jour les paramètres dans chaque fichier
-	for PHP_INI_FILE in "${PHP_INI_FILES[@]}"; do
-	    update_php_ini "$PHP_INI_FILE" "opcache.memory_consumption" "256"
-	    update_php_ini "$PHP_INI_FILE" "opcache.interned_strings_buffer" "32"
-	done
-	log_action "Les fichiers php.ini ont été mis à jour avec les nouveaux paramètres."
-	echo "Les fichiers php.ini ont été mis à jour avec les nouveaux paramètres."
-	sudo a2ensite renaud
-	sudo a2ensite default-ssl
-	sudo a2enmod ssl
-	sudo a2enmod headers
-	sudo a2enmod env
-	sudo a2enmod dir
-	sudo a2enmod mime
-	sudo a2enmod rewrite
-	sudo a2enmod setenvif
-	sudo a2enmod proxy_fcgi
-	sudo a2enmod remoteip
-	sudo a2enmod evasive
-	sudo a2enconf php8.4-fpm
-	sudo chown -R "$USER":www-data /var/www/html/
-
-	sudo systemctl restart apache2
-	log_action "Service apache2 sont redemarrés ✅️\n"
-	echo "Service apache2 sont redemarrés ✅️\n"
-	log_action "PHP Installé ✅️\n"
-	echo "PHP Installé ✅️\n"
+# Dépôt officiel CrowdSec : le script est téléchargé (curl -f) avant d'être exécuté
+install_crowdsec() {
+    curl -fsSL -o "$WORK_DIR/crowdsec-repo.sh" https://install.crowdsec.net
+    sudo sh "$WORK_DIR/crowdsec-repo.sh"
+    apt_get install crowdsec crowdsec-firewall-bouncer-nftables
+    sudo cscli collections install crowdsecurity/sshd
+    sudo cscli collections install crowdsecurity/apache2
+    sudo systemctl enable crowdsec crowdsec-firewall-bouncer
+    sudo systemctl restart crowdsec crowdsec-firewall-bouncer
 }
 
-ufw_install() {
-	# Activer le pare-feu
-	sudo ufw allow 4446/tcp
-	sudo ufw allow 80,443/tcp
-	sudo ufw allow out 587/tcp
-	sudo ufw enable
-	log_action "UFW Installé ✅️\n"
-	echo "UFW Installé ✅️\n"
+# Droits de sSMTP enregistrés dans dpkg (conservés aux mises à jour) et appliqués
+setup_ssmtp() {
+    local mode path
+    while read -r mode path; do
+        sudo dpkg-statoverride --list "$path" > /dev/null ||
+            sudo dpkg-statoverride --update --add root mail "$mode" "$path"
+    done << EOF
+2711 /usr/sbin/ssmtp
+0750 /etc/ssmtp
+0640 /etc/ssmtp/ssmtp.conf
+0644 /etc/ssmtp/revaliases
+EOF
 }
 
-security_install() {
-	# -------------------------
-	# Mises à jour automatiques
-	# -------------------------
-	sudo apt install unattended-upgrades apt-listchanges -y
-	# Active les mises à jour automatiques sans interaction (remplace le dpkg-reconfigure interactif)
-	echo "unattended-upgrades unattended-upgrades/enable_auto_updates boolean true" | \
-	    sudo debconf-set-selections
-	sudo dpkg-reconfigure -f noninteractive unattended-upgrades
-	log_action "Unattended-upgrades Installé ✅️\n"
-	echo "Unattended-upgrades Installé ✅️\n"
-
-	# --------
-	# nftables
-	# --------
-	sudo apt install nftables -y
-	sudo systemctl enable nftables
-	sudo systemctl start nftables
-	log_action "nftables Installé et démarré ✅️\n"
-	echo "nftables Installé et démarré ✅️\n"
-
-	# --------
-	# CrowdSec
-	# --------
-	curl -s https://install.crowdsec.net | sudo sh
-	sudo apt install crowdsec crowdsec-firewall-bouncer-nftables -y
-	sudo systemctl enable crowdsec
-	sudo systemctl enable crowdsec-firewall-bouncer
-	sudo systemctl start crowdsec
-	sudo systemctl start crowdsec-firewall-bouncer
-	# Collections de règles CrowdSec
-	sudo cscli collections install crowdsecurity/sshd
-	sudo cscli collections install crowdsecurity/apache2
-	sudo systemctl restart crowdsec
-	log_action "CrowdSec Installé ✅️\n"
-	echo "CrowdSec Installé ✅️\n"
-
-	# ---------------------
-	# GeoAllow & nft-reload
-	# ---------------------
-	# Les scripts doivent être présents dans l'archive USB (extraits par usb_install)
-	sudo chmod +x /usr/local/bin/update-geoallow.sh
-	sudo /usr/local/bin/update-geoallow.sh
-	sudo chmod +x /usr/local/bin/nft-safe-reload.sh
-	sudo nft -f /etc/nftables.conf
-	log_action "GeoAllow et nft-safe-reload configurés ✅️\n"
-	echo "GeoAllow et nft-safe-reload configurés ✅️\n"
+setup_fail2ban() {
+    # Vérifie la configuration restaurée (dont le filtre phpmyadmin) avant de redémarrer
+    sudo fail2ban-client -t
+    sudo systemctl restart fail2ban
 }
 
-sendmail_install() {
-	sudo chmod 644 /etc/ssmtp/ssmtp.conf
-	sudo chown root:mail /usr/sbin/ssmtp /etc/ssmtp{,/{ssmtp.conf,revaliases}}
-	sudo chmod 2711 /usr/sbin/ssmtp
-	sudo chmod o-rwx /etc/ssmtp /etc/ssmtp/ssmtp.conf; # 0750, 0640
-	sudo dpkg-statoverride --add root mail 2711 /usr/sbin/ssmtp
-	sudo dpkg-statoverride --add root mail 0750 /etc/ssmtp
-	sudo dpkg-statoverride --add root mail 0640 /etc/ssmtp/ssmtp.conf
-	sudo dpkg-statoverride --add root mail 0644 /etc/ssmtp/revaliases
-	log_action "SendMail Installé ✅️\n"
-	echo "SendMail Installé ✅️\n"
+update_rkhunter() {
+    # Code 2 : mises à jour téléchargées et installées (0 : aucune ; 1 : erreur)
+    sudo rkhunter --update || [[ $? -eq 2 ]]
+    sudo rkhunter --propupdate
 }
 
-fail2ban_install() {
-	fail2ban-regex /var/log/apache2/phpmyadmin-access.log /etc/fail2ban/filter.d/phpmyadmin.conf
-	sudo systemctl restart fail2ban
-	log_action "Fail2Ban Installé ✅️\n"
-	echo "Fail2Ban Installé ✅️\n"
+# Code de Nextcloud ; config.php et datanextcloud viennent de l'archive
+install_nextcloud() {
+    cd "$WORK_DIR"
+    wget -q https://download.nextcloud.com/server/releases/latest.zip{,.sha256}
+    if ! sha256sum -c --quiet latest.zip.sha256; then
+        log_action "❌ latest.zip : somme SHA-256 incorrecte, téléchargement corrompu"
+        return 1
+    fi
+    sudo unzip -qo latest.zip -d /var/www/html
+    sudo chown -R www-data:www-data /var/www/html/nextcloud
+    sudo chown www-data:www-data "$HOME/datanextcloud"
 }
 
-portsentry_install() {
-	sudo service portsentry restart
-	log_action "Portsentry Installé ✅️\n"
-	echo "Portsentry Installé ✅️\n"
+setup_clamav() {
+    # freshclam échoue tant que le service clamav-freshclam tient son verrou
+    sudo systemctl stop clamav-freshclam
+    sudo freshclam
+    sudo systemctl enable --now clamav-freshclam clamav-daemon
 }
 
-rkhunter_install() {
-	sudo rkhunter --update
-	sudo rkhunter --propupdate
-	log_action "RKHunter Installé ✅️\n"
-	echo "RKHunter Installé ✅️\n"
+install_matomo() {
+    cd "$WORK_DIR"
+    wget -q https://builds.matomo.org/matomo.zip \
+        https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb
+    sudo unzip -qo matomo.zip -d "$WEB_DIR"
+    sudo mv GeoLite2-City.mmdb "$WEB_DIR/matomo/misc/"
+    sudo chown -R www-data:www-data "$WEB_DIR/matomo"
 }
 
-logwatch_install() {
-	sudo mkdir /var/cache/logwatch
-	log_action "Logwatch Installé ✅️\n"
-	echo "Logwatch Installé ✅️\n"
+# Dernière release ; la configuration existante (phpsysinfo.ini) est conservée
+install_phpsysinfo() {
+    local dest=$WEB_DIR/phpsysinfo url
+    url=$(curl -fsSL https://api.github.com/repos/phpsysinfo/phpsysinfo/releases/latest |
+        grep '"tarball_url"' | cut -d '"' -f 4)
+    if [[ -f $dest/phpsysinfo.ini ]]; then
+        sudo cp "$dest/phpsysinfo.ini" "$WORK_DIR/"
+    fi
+    sudo rm -rf "$dest"
+    sudo mkdir -p "$dest"
+    curl -fsSL "$url" | sudo tar -xz --strip-components=1 -C "$dest"
+    if [[ -f $WORK_DIR/phpsysinfo.ini ]]; then
+        sudo cp "$WORK_DIR/phpsysinfo.ini" "$dest/"
+    else
+        sudo cp "$dest/phpsysinfo.ini.new" "$dest/phpsysinfo.ini"
+    fi
+    sudo chown -R www-data:www-data "$dest"
 }
 
-nextcloud_install() {
-	cd /home/"$USER"
-	wget https://download.nextcloud.com/server/releases/latest.zip
-	wget https://download.nextcloud.com/server/releases/latest.zip.sha256
-	# Vérifier l'intégrité du fichier téléchargé
-	if sha256sum -c latest.zip.sha256 --quiet; then
-		log_action "Vérification de l'intégrité réussie ✅️"
-		echo "Vérification de l'intégrité réussie ✅️"
-	else
-		log_action "Erreur de vérification du fichier. Le téléchargement ou le fichier est corrompu ❌"
-		echo "Erreur de vérification du fichier. Le téléchargement ou le fichier est corrompu ❌"
-		exit 1
-	fi
-	unzip latest.zip
-	sudo cp -rv latest /var/www/html/
-	mv latest nextcloud
-	sudo chown www-data:www-data /var/www/html/nextcloud/ -Rv
-	tar -xvzf "$BACKUP_ARCHIVE" -C / "home/"$USER"/datanextcloud" "var/www/html/nextcloud/config/config.php"
-	sudo chown www-data:www-data /home/"$USER"/datanextcloud
-	sudo chown www-data:www-data var/www/html/nextcloud/config/config.php
-	log_action "Nextcloud Installé ✅️\n"
-	echo "Nextcloud Installé ✅️\n"
+# Fork maintenu (billw2/rpi-clone est abandonné depuis 2020)
+install_rpiclone() {
+    clone_or_update https://github.com/geerlingguy/rpi-clone.git "$HOME/rpi-clone"
+    sudo cp "$HOME/rpi-clone/rpi-clone" "$HOME/rpi-clone/rpi-clone-setup" /usr/local/sbin/
 }
 
-certbot_install() {
-	cd /home/"$USER" && wget https://dl.eff.org/certbot-auto
-	sudo chmod a+x certbot-auto
-	sudo ./certbot-auto
-	sudo certbot renew --rsa-key-size 4096 --force-renewal
-	log_action "Certbot Installé ✅️\n"
-	echo "Certbot Installé ✅️\n"
-}
+# Analyse des journaux par IA, en service systemd. La configuration n'est demandée
+# qu'à la première installation : un .env existant garde config.ini et les secrets.
+install_logianalyzer() {
+    local dir=$HOME/LogIAnalyzer log_files email_sender email_receiver smtp_server ai_api_key smtp_password
+    clone_or_update https://github.com/renaudgweb/LogIAnalyzer.git "$dir"
+    python3 -m venv "$dir/venv"
+    "$dir/venv/bin/pip" install -r "$dir/requirements.txt"
 
-clamav_install() {
-	sudo freshclam
-	sudo systemctl start clamav-daemon && sudo systemctl enable clamav-daemon
-	log_action "ClamAV Installé ✅️\n"
-	echo "ClamAV Installé ✅️\n"
-}
-
-automysqlbackup_install() {
-	mkdir /home/"$USER"/automysqlbackup
-	sudo cp /media/"$USER"/USB/automysqlbackup/ /home/"$USER"/automysqlbackup/
-	log_action "AutoMySQLBackup Installé ✅️\n"
-	echo "AutoMySQLBackup Installé ✅️\n"
-}
-
-matomo_install() {
-	wget https://builds.matomo.org/matomo.zip && unzip matomo.zip -d /var/www/html/renaud
-	git clone --recursive https://github.com/maxmind/libmaxminddb
-	cd libmaxminddb && ./bootstrap
-	wget https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb
-	sudo mv GeoLite2-City.mmdb /var/www/html/renaud/matomo/misc/
-	log_action "Matomo Installé ✅️\n"
-	echo "Matomo Installé ✅️\n"
-}
-
-phpsysinfo_install() {
-	# Définition des variables
-	INSTALL_DIR="/var/www/html/renaud/phpsysinfo"
-	TMP_DIR="/tmp/phpsysinfo_install"
-	ARCHIVE_NAME="phpsysinfo.tar.gz"
-	# Création du répertoire temporaire
-	mkdir -p "$TMP_DIR"
-	cd "$TMP_DIR"
-	# Récupération du lien de téléchargement de la dernière version
-	TARBALL_URL=$(curl -s https://api.github.com/repos/phpsysinfo/phpsysinfo/releases/latest | grep '"tarball_url"' | cut -d '"' -f 4)
-	# Vérification si l'URL est bien récupérée
-	if [[ -z "$TARBALL_URL" ]]; then
-		log_action "Erreur : Impossible de récupérer le lien de téléchargement."
-	    echo "Erreur : Impossible de récupérer le lien de téléchargement."
-	    exit 1
-	fi
-	# Téléchargement de l'archive
-	log_action "Téléchargement de phpsysinfo..."
-	echo "Téléchargement de phpsysinfo..."
-	wget -q "$TARBALL_URL" -O "$ARCHIVE_NAME"
-	# Suppression de l'ancienne installation si elle existe
-	if [[ -d "$INSTALL_DIR" ]]; then
-		log_action "Suppression de l'ancienne installation..."
-	    echo "Suppression de l'ancienne installation..."
-	    rm -rf "$INSTALL_DIR"
-	fi
-	# Extraction de l'archive
-	log_action "Extraction de l'archive..."
-	echo "Extraction de l'archive..."
-	tar -xzf "$ARCHIVE_NAME"
-	# Trouver le dossier extrait (qui a un nom dynamique)
-	EXTRACTED_DIR=$(ls -d phpsysinfo-*/ 2>/dev/null | head -n 1)
-	# Vérification si l'extraction s'est bien déroulée
-	if [[ -z "$EXTRACTED_DIR" ]]; then
-		log_action "Erreur : Impossible de trouver le dossier extrait."
-	    echo "Erreur : Impossible de trouver le dossier extrait."
-	    exit 1
-	fi
-	# Déplacement vers le répertoire d'installation
-	mv "$EXTRACTED_DIR" "$INSTALL_DIR"
-	# Nettoyage des fichiers temporaires
-	rm -rf "$TMP_DIR"
-	# Attribution des permissions correctes
-	log_action "Configuration des permissions..."
-	echo "Configuration des permissions..."
-	chown -R www-data:www-data "$INSTALL_DIR"
-	chmod -R 755 "$INSTALL_DIR"
-	log_action "PHPSysInfo installé ✅️\n"
-	echo "PHPSysInfo installé ✅️\n"
-}
-
-rpiclone_install() {
-	cd /home/"$USER" && git clone https://github.com/billw2/rpi-clone.git
-	cd rpi-clone
-	sudo cp rpi-clone rpi-clone-setup /usr/local/sbin
-	log_action "RPI Clone installé ✅️\n"
-	echo "RPI Clone installé ✅️\n"
-}
-
-logianalyzer_install() {
-	cd /home/"$USER" && git clone https://github.com/renaudgweb/LogIAnalyzer.git
-	cd LogIAnalyzer
-	pip install -r requirements.txt
-	read -p "Entrez les chemins des fichiers logs (séparés par des virgules) : " log_files
-	read -p "Entrez l'adresse email de l'expéditeur : " email_sender
-	read -p "Entrez l'adresse email du destinataire : " email_receiver
-	read -p "Entrez le serveur SMTP : " smtp_server
-	cat > "config.ini" <<EOL
+    if [[ ! -f $dir/.env ]]; then
+        log_files=$(read_value "Entrez les chemins des fichiers logs (séparés par des virgules) : ")
+        email_sender=$(read_value "Entrez l'adresse email de l'expéditeur : ")
+        email_receiver=$(read_value "Entrez l'adresse email du destinataire : ")
+        smtp_server=$(read_value "Entrez le serveur SMTP : ")
+        ai_api_key=$(read_value "Entrez la clé API IA : " -s)
+        smtp_password=$(read_value "Entrez le mot de passe SMTP : " -s)
+        cat > "$dir/config.ini" << EOF
 [Settings]
 log_files = $log_files
 email_sender = $email_sender
@@ -612,185 +443,179 @@ log_check_interval = 300
 ai_temperature = 0.5
 ai_max_tokens = 4096
 daily_report_file = /var/log/log_analyzer_daily_report.txt
-EOL
-	read -p "Entrez la clé API IA : " ai_api_key
-	read -p "Entrez le mot de passe SMTP : " smtp_password
-	touch .env
-	echo "AI_API_KEY=$ai_api_key" > .env
-	echo "SMTP_PASSWORD=$smtp_password" > .env
-	sudo chmod 600 .env
-	sudo touch /etc/systemd/system/logianalyzer.service
-	sudo tee /etc/systemd/system/logianalyzer.service > /dev/null <<EOL
+EOF
+        # Secrets lisibles par le seul propriétaire dès la création du fichier
+        (
+            umask 077
+            printf 'AI_API_KEY=%s\nSMTP_PASSWORD=%s\n' "$ai_api_key" "$smtp_password" > "$dir/.env"
+        )
+    fi
+
+    sudo tee /etc/systemd/system/logianalyzer.service > /dev/null << EOF
 [Unit]
 Description=Surveillance des logs avec IA
 After=network.target
 
 [Service]
 User=root
-ExecStart=/usr/bin/python3 /home/"$USER"/LogIAnalyzer/logianalyzer.py
+WorkingDirectory=$dir
+ExecStart=$dir/venv/bin/python $dir/logianalyzer.py
 Restart=always
 
 [Install]
 WantedBy=multi-user.target
-EOL
-	sudo systemctl daemon-reload
-	sudo systemctl enable logianalyzer
-	sudo systemctl start logianalyzer
-	log_action "LogIAnalyzer installé ✅️\n"
-	echo "LogIAnalyzer installé ✅️\n"
+EOF
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now logianalyzer
 }
 
-crontab_install() {
-	# Obtient le contenu du crontab de l'utilisateur courant s'il existe, sinon crée un fichier vide
-	sudo -u "$USER" crontab -l > crontab_temp 2>/dev/null || touch crontab_temp
-	{
-		echo ""
-		echo "SHELL=/bin/bash"
-
-		echo "# Reboot Notification via Nextcloud Talk"
-		echo "@reboot /home/"$USER"/Documents/nextcloudBot/./reboot.sh"
-
-		echo "# CPU high usage Notification (every 5min)"
-		echo "*/5 * * * * /home/"$USER"/Documents/nextcloudBot/./cpu.sh"
-
-		echo "# RAM Memory high usage Notification (every 5min)"
-		echo "*/5 * * * * /home/"$USER"/Documents/nextcloudBot/./free.sh"
-
-		echo "# Disk space high usage Notification"
-		echo "@daily /home/"$USER"/Documents/nextcloudBot/./disk.sh"
-
-		echo "# Temperature high usage Notification (every 5min)"
-		echo "*/5 * * * * /home/"$USER"/Documents/nextcloudBot/./temp.sh"
-
-		echo "# Weather NC Talk Bot Notification (All days at 08:35am)"
-		echo "35 8 * * * /home/"$USER"/Documents/nextcloudBot/./weather.sh"
-
-		echo "# Random ISS, ChuckNorris, Weather Notification (all Saturday @ random time of 2h after 18h)"
-		echo "0 18 * * 6 sleep \$(( RANDOM \% 7200 )); /home/"$USER"/Documents/nextcloudBot/./random.sh"
-	} >> crontab_temp
-	# Installe la nouvelle crontab pour l'utilisateur actuel
-	if sudo -u "$USER" crontab crontab_temp; then
-		rm crontab_temp
-		log_action "Cron is installed successfully ✔️\n"
-		echo "Cron is installed successfully ✔️\n"
-	else
-		log_action "Error during cron installation ❌"
-		echo "Error during cron installation ❌"
-		rm crontab_temp
-		exit 1
-	fi
-
-	read -p "Entrez l'adresse email du destinataire de log RPI Clone : " email_receiver
-  	# sudo crontab
-	# Obtient le contenu du crontab de root s'il existe, sinon crée un fichier vide
-	sudo crontab -u root -l > crontab_temp 2>/dev/null || touch crontab_temp
-	# Ajoute les nouvelles lignes à la fin du fichier temporaire
-	{
-		echo "# script de sauvegarde du lundi au dimanche à 05h00"
-		echo "00 05 * * 1-7 /home/"$USER"/exeBackup.sh"
-
-		echo "# script de sauvegarde de base de données MariaDB quotidien"
-		echo "00 04 * * 1-7 /usr/sbin/automysqlbackup"
-
-		echo "# script de renouvelement certificat SSL 1 fois par mois"
-		echo "@monthly certbot renew --rsa-key-size 4096 --force-renewal"
-
-		echo "# Script affichage Temperature CPU sur TM1637 au redemarrage"
-		echo "@reboot python3 /home/"$USER"/Documents/tm1637/cpuTemp.py"
-
-		echo "# Disable WiFi"
-		echo "@reboot ifconfig wlan0 down"
-
-		echo "# Start Wondershaper"
-		echo "@reboot wondershaper -a eth0 -d 4096 -u 8192"
-
-		echo "# Maj paquets apt tous les jours à 3h du matin"
-		echo "0 3 * * * /usr/bin/apt update && /usr/bin/apt upgrade -y"
-
-		echo "# RPI Clone tous les lundis à 02h00 du matin"
-		echo "0 2 * * 1 echo \"yes\" | rpi-clone sdb -v > /var/log/rpi-clone.log 2>&1 && mailx -s \"RPi Clone Log\" "$email_receiver" < /var/log/rpi-clone.log"
-
-		echo "# Nextcloud crontab"
-		echo "*/5 * * * * su -s /bin/sh -c \"php -f /var/www/html/nextcloud/cron.php --define apc.enable_cli=1\" www-data > /home/"$USER"/CRON.txt 2>&1"
-
-		echo "# Mise à jour GeoAllow + rechargement nftables tous les lundis à 04h00"
-		echo "0 4 * * 1 /usr/local/bin/update-geoallow.sh && /usr/local/bin/nft-safe-reload.sh"
-	} >> crontab_temp
-	# Installe la nouvelle crontab pour root
-	if sudo crontab -u root crontab_temp; then
-		rm crontab_temp
-		log_action "Cron is installed successfully ✔️\n"
-		echo "Cron is installed successfully ✔️\n"
-	else
-		log_action "Error during cron installation ❌"
-		echo "Error during cron installation ❌"
-		rm crontab_temp
-		exit 1
-	fi
-}
-
-main_install() {
-	#user_install
-	usb_install
-	iptable_install
-	apt_install
-	wiringpi_install
-	a2_install
-	wondershaper_install
-	mysql_install
-	phpmyadmin_install
-	modsecurity_install
-	modsecurity_crs_install
-	fpm_php_install
-	php_install
-	ufw_install
-	security_install
-	sendmail_install
-	fail2ban_install
-	portsentry_install
-	rkhunter_install
-	logwatch_install
-	nextcloud_install
-	certbot_install
-	clamav_install
-	automysqlbackup_install
-	matomo_install
-	phpsysinfo_install
-	rpiclone_install
-	logianalyzer_install
-	crontab_install
-
-	sudo apt update && sudo apt -y autoremove && sudo apt -y clean
-	log_action "Les mises à jour sont installés ✅️\n"
-	echo "Les mises à jour sont installés ✅️\n"
-}
-
-prompt_choice() {
-    local prompt=$1
-    local choice
-    while true; do
-        echo "$prompt"
-        read -r choice
-        case $choice in
-            [Yy]* ) return 0;;
-            [Nn]* ) echo "Bye 👋"; exit;;
-            * ) echo "⛔️Entrez Y ou N";;
-        esac
+setup_crontabs() {
+    local email=""
+    # L'adresse est écrite dans une tâche root : seuls les caractères d'un email sont admis
+    until [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]]; do
+        email=$(read_value "Entrez l'adresse email du destinataire de log RPI Clone : ")
     done
+
+    set_cron_block "$USER" << EOF
+SHELL=/bin/bash
+# Reboot Notification via Nextcloud Talk
+@reboot $HOME/Documents/nextcloudBot/./reboot.sh
+# CPU high usage Notification (every 5min)
+*/5 * * * * $HOME/Documents/nextcloudBot/./cpu.sh
+# RAM Memory high usage Notification (every 5min)
+*/5 * * * * $HOME/Documents/nextcloudBot/./free.sh
+# Disk space high usage Notification
+@daily $HOME/Documents/nextcloudBot/./disk.sh
+# Temperature high usage Notification (every 5min)
+*/5 * * * * $HOME/Documents/nextcloudBot/./temp.sh
+# Weather NC Talk Bot Notification (All days at 08:35am)
+35 8 * * * $HOME/Documents/nextcloudBot/./weather.sh
+# Random ISS, ChuckNorris, Weather Notification (all Saturday @ random time of 2h after 18h)
+0 18 * * 6 sleep \$(( RANDOM \% 7200 )); $HOME/Documents/nextcloudBot/./random.sh
+EOF
+
+    # Le PATH par défaut de cron (/usr/bin:/bin) ne contient ni rpi-clone ni wondershaper
+    set_cron_block root << EOF
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# script de sauvegarde du lundi au dimanche à 05h00
+00 05 * * 1-7 $HOME/exeBackup.sh
+# script de renouvelement certificat SSL 1 fois par mois
+@monthly certbot renew --rsa-key-size 4096 --force-renewal
+# Script affichage Temperature CPU sur TM1637 au redemarrage
+@reboot $HOME/Documents/tm1637/venv/bin/python $HOME/Documents/tm1637/cpuTemp.py
+# Disable WiFi
+@reboot ip link set wlan0 down
+# Start Wondershaper
+@reboot wondershaper -a eth0 -d 4096 -u 8192
+# RPI Clone tous les lundis à 02h00 du matin
+0 2 * * 1 echo "yes" | rpi-clone sdb -v > /var/log/rpi-clone.log 2>&1 && mailx -s "RPi Clone Log" $email < /var/log/rpi-clone.log
+# Nextcloud crontab
+*/5 * * * * su -s /bin/sh -c "php -f /var/www/html/nextcloud/cron.php --define apc.enable_cli=1" www-data > $HOME/CRON.txt 2>&1
+# Mise à jour GeoAllow + rechargement nftables tous les lundis à 04h00
+0 4 * * 1 /usr/local/bin/update-geoallow.sh && /usr/local/bin/nft-safe-reload.sh
+EOF
 }
 
-# Demande initiale pour commencer l'installation
-prompt_choice "Voulez-vous continuer ? [Y]es✔️, ou [N]o❌ : " && main_install
+# Exécute l'étape $1 (commande et arguments suivants) dans un sous-shell (errexit
+# actif, « cd » isolé). Un échec est noté dans FAILED sans interrompre la suite.
+# Ne pas appeler dans un if, &&, || ou ! : bash y désactive errexit, même dans
+# le sous-shell, et une étape en échec continuerait jusqu'au bout.
+run_step() {
+    local name=$1 rc
+    shift
+    echo
+    log_action "==> $name"
+    set +o errexit
+    (
+        set -o errexit
+        "$@"
+    )
+    rc=$?
+    set -o errexit
+    if ((rc == 0)); then
+        log_action "$name : terminé ✅️"
+    else
+        log_action "⛔️ $name : échec (code $rc)" >&2
+        FAILED+=("$name")
+    fi
+}
 
-# Message rappelant les tâches manuelles avec couleur
-printf "\e[31m⚠️ Rappel ⚠️\e[0m\n  \e[33m- Restaurer la base de données\n  - Changer l'ID du bot Nextcloud\e[0m\n"
+main() {
+    if ((EUID == 0)); then
+        echo "⛔️ Lancez ce script en utilisateur normal (sans sudo) : il utilise sudo lui-même." >&2
+        exit 1
+    fi
+    # Toute la sortie est aussi écrite dans le journal
+    exec > >(tee -a "$LOGFILE") 2>&1
 
-while true; do
-    printf "\e[32mInstallation terminée 🚀 [R]ebooter ou [Q]uitter ?\e[0m\n"
-    read -r REPLY
-    case $REPLY in
-        [Rr]* ) sudo reboot; break;;
-        [Qq]* ) echo "Bye 👋"; exit;;
-        * ) echo "⛔️Entrez R ou Q";;
-    esac
-done
+    banner
+    local answer
+    answer=$(ask "Voulez-vous continuer ? [Y]es✔️, ou [N]o❌ : " yn)
+    if [[ $answer == n ]]; then
+        echo "Bye 👋"
+        exit 0
+    fi
+
+    WORK_DIR=$(mktemp -d /var/tmp/server-install.XXXXXX)
+    trap 'rm -rf "$WORK_DIR"' EXIT
+
+    # Étapes indispensables : un échec arrête l'installation
+    mount_usb
+    log_action "Restauration de l'archive $BACKUP_ARCHIVE"
+    restore_backup
+    log_action "Installation des paquets APT"
+    install_packages
+
+    # Étapes indépendantes : un échec est signalé dans le résumé final
+    run_step Clavier sudo setupcon
+    run_step SSH restart_ssh
+    run_step "Apache et MariaDB" sudo systemctl enable --now apache2 mariadb
+    run_step wiringpi install_wiringpi
+    run_step wondershaper install_wondershaper
+    run_step MariaDB secure_mariadb
+    run_step phpMyAdmin sudo ln -sfn /usr/share/phpmyadmin "$WEB_DIR/phpmyadmin"
+    run_step ModSecurity setup_modsecurity
+    run_step PHP setup_php
+    run_step unattended-upgrades setup_unattended_upgrades
+    run_step nftables setup_nftables
+    run_step CrowdSec install_crowdsec
+    run_step sSMTP setup_ssmtp
+    run_step Fail2Ban setup_fail2ban
+    run_step Portsentry sudo systemctl restart portsentry
+    run_step RKHunter update_rkhunter
+    run_step Logwatch sudo mkdir -p /var/cache/logwatch
+    run_step Nextcloud install_nextcloud
+    # certbot-auto est abandonné : paquet Debian, renouvellement par certbot.timer.
+    # Interactif (choix des domaines), clé RSA 4096 comme auparavant.
+    run_step Certbot sudo certbot --apache --key-type rsa --rsa-key-size 4096
+    run_step ClamAV setup_clamav
+    run_step AutoMySQLBackup cp -r "$USB_DIR/automysqlbackup" "$HOME/"
+    run_step Matomo install_matomo
+    run_step phpSysInfo install_phpsysinfo
+    run_step rpi-clone install_rpiclone
+    run_step LogIAnalyzer install_logianalyzer
+    run_step Crontabs setup_crontabs
+
+    apt_get autoremove
+    apt_get clean
+
+    # Message rappelant les tâches manuelles avec couleur
+    printf "\e[31m⚠️ Rappel ⚠️\e[0m\n  \e[33m- Restaurer la base de données\n  - Changer l'ID du bot Nextcloud\e[0m\n"
+    if ((${#FAILED[@]})); then
+        log_action "Installation terminée avec des échecs ❌ : ${FAILED[*]}"
+    else
+        log_action "Installation terminée 🚀"
+    fi
+
+    answer=$(ask "[R]ebooter ou [Q]uitter ? " rq)
+    if [[ $answer == r ]]; then
+        sudo reboot
+    fi
+    echo "Bye 👋"
+    [[ ${#FAILED[@]} -eq 0 ]] || exit 1
+}
+
+# Exécuté directement (et non chargé avec « source ») : lancer l'installation
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
